@@ -740,7 +740,12 @@ impl Engine {
             // wait for it there, not be pulled onto another display.
             let moved = focused != std::mem::replace(&mut self.system_focus, focused);
             if let Some(id) = focused {
-                self.follow_focus(id, moved);
+                if moved && self.scratch.iter().any(|&(w, _)| w == id) {
+                    // Focused from outside (⌘Tab, the Dock): show it, not leave it parked.
+                    self.scratch_visible = true;
+                }
+                let column = if moved { self.column_for_focus(id) } else { id };
+                self.follow_focus(column, moved);
                 self.touch(id);
             }
         }
@@ -757,12 +762,12 @@ impl Engine {
             if self.info.contains_key(&old) {
                 continue;
             }
-            let managed =
-                |id| self.scratch.iter().any(|&(w, _)| w == id) || self.workspaces.iter().any(|w| w.contains(id));
             let Some(new) = self
                 .info
                 .values()
-                .find(|w| w.pid == info.pid && (w.tabs.contains(&old) || info.tabs.contains(&w.id)) && !managed(w.id))
+                .find(|w| {
+                    w.pid == info.pid && (w.tabs.contains(&old) || info.tabs.contains(&w.id)) && !self.is_managed(w.id)
+                })
                 .map(|w| w.id)
             else {
                 continue;
@@ -1048,6 +1053,29 @@ impl Engine {
         self.follow_focus(id, true);
         raise.push(id);
         true
+    }
+
+    fn is_managed(&self, id: WindowId) -> bool {
+        self.scratch.iter().any(|&(w, _)| w == id) || self.workspaces.iter().any(|w| w.contains(id))
+    }
+
+    /// The window the strip follows when system focus moves to `id`: itself
+    /// if managed, else (a dialog, a panel, any floating window) its app's
+    /// latest tiled window, so bringing the app forward still scrolls to it.
+    fn column_for_focus(&self, id: WindowId) -> WindowId {
+        if self.is_managed(id) {
+            return id;
+        }
+        let Some(pid) = self.backend.focused_app() else { return id };
+        let tiled = self.workspaces.iter().flat_map(|w| w.windows());
+        self.mru
+            .iter()
+            .copied()
+            .chain(tiled)
+            .find(|w| {
+                self.info.get(w).is_some_and(|i| i.pid == pid) && self.workspaces.iter().any(|ws| ws.contains(*w))
+            })
+            .unwrap_or(id)
     }
 
     /// Makes the display showing `id` active and focuses `id` there. A
@@ -1604,6 +1632,37 @@ mod tests {
         engine.sync().unwrap();
         assert_eq!(engine.workspace(0).unwrap().scroll(), 0.0);
         assert_eq!(backend.frame_of(1).unwrap().x, 8.0);
+    }
+
+    #[test]
+    fn focus_on_a_floating_window_scrolls_to_its_apps_latest_column() {
+        let (mut engine, backend) = engine_with(vec![
+            window(1, 0.0, 600.0),
+            window(2, 100.0, 600.0),
+            WindowInfo { pid: 101, ..window(3, 200.0, 600.0) },
+        ]);
+        engine.sync().unwrap();
+        backend.set_focused(Some(2));
+        engine.sync().unwrap();
+        // Its app comes forward with a dialog or panel focused, which has no column.
+        backend.add(WindowInfo { pid: 101, is_standard: false, ..window(9, 300.0, 200.0) });
+        backend.set_focused(Some(9));
+        engine.sync().unwrap();
+        // None of the app's windows was focused yet: the first in the strip.
+        assert_eq!(engine.workspace(0).unwrap().focused_window(), Some(1));
+        assert_eq!(engine.workspace(0).unwrap().scroll(), 0.0);
+
+        backend.set_focused(Some(3));
+        engine.sync().unwrap();
+        backend.set_focused(Some(2));
+        engine.sync().unwrap();
+        backend.set_focused(Some(9));
+        engine.sync().unwrap();
+        assert_eq!(engine.workspace(0).unwrap().focused_window(), Some(3));
+        // Only on the way in: the dialog staying focused leaves the strip alone.
+        engine.command(Command::ScrollBy(-10000.0)).unwrap();
+        engine.sync().unwrap();
+        assert_eq!(engine.workspace(0).unwrap().focused_window(), Some(3));
     }
 
     #[test]
@@ -2235,6 +2294,19 @@ mod tests {
         assert_eq!(engine.command(Command::FocusWindow(2)), Ok(true));
         assert!(engine.state().scratch_visible);
         assert_eq!(backend.focused_window(), Some(2));
+    }
+
+    #[test]
+    fn system_focus_on_a_hidden_scratch_window_shows_the_layer() {
+        let (mut engine, backend) = engine_with_scratch();
+        engine.command(Command::ToggleScratch).unwrap();
+        engine.sync().unwrap();
+        assert!(!engine.state().scratch_visible);
+        // Its app came forward with ⌘Tab or the Dock.
+        backend.set_focused(Some(2));
+        engine.sync().unwrap();
+        assert!(engine.state().scratch_visible);
+        assert!(!is_hidden(backend.frame_of(2).unwrap()));
     }
 
     #[test]
