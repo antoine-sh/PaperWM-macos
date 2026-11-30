@@ -233,6 +233,8 @@ impl WindowBackend for AxBackend {
         // the tab they were behind, and those not reported at the last read.
         let mut was_behind: HashMap<WindowId, WindowId> = HashMap::new();
         let mut came_forward = BTreeSet::new();
+        // Their apps, whose away windows may be the tabs these hid.
+        let mut came_forward_apps = BTreeSet::new();
         let mut app_errors: HashMap<i32, String> = HashMap::new();
         for (pid, (app_name, ids)) in apps {
             if self.is_stalled(pid) {
@@ -360,6 +362,7 @@ impl WindowBackend for AxBackend {
                 }
                 if !cached.is_some_and(|c| c.was_reported) {
                     came_forward.insert(id);
+                    came_forward_apps.insert(pid);
                 }
                 // macOS owns a fullscreen window's size, so it is asked once it leaves.
                 let is_resizable = match cached.and_then(|cached| cached.is_resizable) {
@@ -422,10 +425,11 @@ impl WindowBackend for AxBackend {
             }
             let pid = cached.pid;
             // Windows on their way to closing are only asked again once due,
-            // unless their app notified; others when their app was read or
-            // left the screen (closed to the background, say).
+            // unless their app notified or showed a window, maybe a tab of
+            // theirs; others when their app was read or left the screen
+            // (closed to the background, say).
             let wanted = if absence.is_counting(id) {
-                absence.is_due(id, now)
+                absence.is_due(id, now) || came_forward_apps.contains(&pid)
             } else {
                 read_apps.contains(&pid) || (seen.contains_key(&pid) && !present_apps.contains(&pid))
             };
@@ -520,7 +524,7 @@ impl WindowBackend for AxBackend {
                 cached.was_reported = false;
                 continue;
             }
-            if cached.was_reported || was_tab {
+            if cached.was_reported || was_tab || came_forward_apps.contains(&h.pid) {
                 let why = if read_apps.contains(&h.pid) {
                     // The frames tell a background tab that was not matched from a window gone elsewhere.
                     let frames: Vec<String> = shown.iter().filter(|s| s.pid == h.pid).map(|s| show(s.frame)).collect();
