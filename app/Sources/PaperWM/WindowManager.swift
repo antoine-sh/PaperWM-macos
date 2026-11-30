@@ -375,9 +375,14 @@ final class WindowManager {
         let pid = app.processIdentifier
         engine.observeApp(pid)
         scheduleSync()
-        // Freshly launched apps often refuse Accessibility requests for a
-        // moment; observing again is a no-op once it has worked.
-        for delay in [0.5, 2.0] {
+        // Freshly launched apps often refuse Accessibility requests for a moment.
+        observeAndSyncAgain(pid, after: [0.5, 2.0])
+    }
+
+    /// Observes `pid` and syncs again after each delay; observing again is a
+    /// no-op once it has worked.
+    private func observeAndSyncAgain(_ pid: pid_t, after delays: [Double]) {
+        for delay in delays {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 MainActor.assumeIsolated {
                     self?.engine.observeApp(pid)
@@ -400,6 +405,10 @@ final class WindowManager {
         if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
            app.activationPolicy == .regular {
             engine.observeApp(app.processIdentifier)
+            // An app busy as it comes forward reports no focused window, and
+            // nothing else syncs once it answers; the engine leaves a busy app
+            // alone for 2 s after a call times out, hence the last delay.
+            observeAndSyncAgain(app.processIdentifier, after: [0.3, 3.0])
         }
         scheduleSync()
     }
