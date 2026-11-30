@@ -20,9 +20,17 @@ use crate::geometry::{Point, Rect, Size};
 use crate::log;
 use crate::settle::Settling;
 use crate::tabs;
+use core_foundation::base::CFType;
 
 /// How long a closed tab waits for one of its tabs to come forward.
 const CLOSING_HOLD: Duration = Duration::from_secs(1);
+
+/// A window's frame from its position and size values.
+fn frame_of(position: &Option<CFType>, size: &Option<CFType>) -> Rect {
+    let origin = position.as_ref().and_then(as_point).unwrap_or_default();
+    let size = size.as_ref().and_then(as_size).unwrap_or_default();
+    Rect::new(origin.x, origin.y, size.width, size.height)
+}
 
 /// A frame as `x,y wxh` for the log.
 fn show(frame: Rect) -> String {
@@ -236,12 +244,8 @@ impl WindowBackend for AxBackend {
         // or away. Listed ones not known before are dropped unless a tab.
         let mut hidden: Vec<tabs::Hidden> = Vec::new();
         let mut unknown_hidden = BTreeSet::new();
-        // Reported windows that were background tabs at the last read, with
-        // the tab they were behind, and those not reported at the last read.
-        let mut was_behind: HashMap<WindowId, WindowId> = HashMap::new();
-        let mut came_forward = BTreeSet::new();
-        // Their apps, whose away windows may be the tabs these hid.
-        let mut came_forward_apps = BTreeSet::new();
+        // Windows on screen or in fullscreen, which background tabs hide behind.
+        let mut shown: Vec<tabs::Shown> = Vec::new();
         let mut app_errors: HashMap<i32, String> = HashMap::new();
         for (pid, (app_name, ids)) in apps {
             if self.is_stalled(pid) {
@@ -309,9 +313,7 @@ impl WindowBackend for AxBackend {
                 }
                 let is_standard = cached.is_some_and(|cached| cached.is_standard)
                     || subrole.as_ref().and_then(as_string).as_deref() == Some(kAXStandardWindowSubrole);
-                let origin = position.as_ref().and_then(as_point).unwrap_or_default();
-                let size = size.as_ref().and_then(as_size).unwrap_or_default();
-                let frame = Rect::new(origin.x, origin.y, size.width, size.height);
+                let frame = frame_of(position, size);
                 let mut info = WindowInfo {
                     id,
                     pid,
@@ -364,12 +366,14 @@ impl WindowBackend for AxBackend {
                         continue;
                     }
                 };
-                if let Some(host) = cached.and_then(|c| c.tab_of) {
-                    was_behind.insert(id, host);
-                }
-                if !cached.is_some_and(|c| c.was_reported) {
-                    came_forward.insert(id);
-                    came_forward_apps.insert(pid);
+                if !info.is_minimized {
+                    shown.push(tabs::Shown {
+                        id,
+                        pid,
+                        frame,
+                        was_behind: cached.and_then(|c| c.tab_of),
+                        came_forward: !cached.is_some_and(|c| c.was_reported),
+                    });
                 }
                 // macOS owns a fullscreen window's size, so it is asked once it leaves.
                 let is_resizable = match cached.and_then(|cached| cached.is_resizable) {
@@ -428,6 +432,8 @@ impl WindowBackend for AxBackend {
         let hosting: BTreeSet<WindowId> = previous.values().filter_map(|c| c.tab_of).collect();
         let mut closing = self.closing.borrow_mut();
         let mut absence = self.absence.borrow_mut();
+        // Apps that showed a window, whose away windows may be the tabs it hid.
+        let came_forward_apps: BTreeSet<i32> = shown.iter().filter(|s| s.came_forward).map(|s| s.pid).collect();
         for (id, mut cached) in previous {
             if elements.contains_key(&id) {
                 continue;
@@ -447,14 +453,8 @@ impl WindowBackend for AxBackend {
                 unanswered.push(id);
             }
             if look {
-                let probe = [
-                    kAXSubroleAttribute,
-                    kAXMinimizedAttribute,
-                    FULL_SCREEN_ATTRIBUTE,
-                    kAXPositionAttribute,
-                    kAXSizeAttribute,
-                ];
-                match self.timed(pid, || cached.element.values(&probe)) {
+                // One value per attribute, in `WINDOW_ATTRIBUTES` order.
+                match self.timed(pid, || cached.element.values(&WINDOW_ATTRIBUTES)) {
                     Err(err) if err == kAXErrorInvalidUIElement => {
                         if hosting.contains(&id) {
                             log::line(format!("backend: {id} {} closed; its column waits for a tab", cached.app_name));
@@ -464,7 +464,7 @@ impl WindowBackend for AxBackend {
                         }
                         continue;
                     }
-                    Ok(values) if values.get(1).and_then(Option::as_ref).and_then(as_bool) == Some(true) => {
+                    Ok(values) if values[4].as_ref().and_then(as_bool) == Some(true) => {
                         self.depart(id, &cached, Departure::Minimized);
                         continue;
                     }
@@ -472,7 +472,7 @@ impl WindowBackend for AxBackend {
                         self.depart(id, &cached, Departure::AppHidden);
                         continue;
                     }
-                    Ok(values) if values.get(2).and_then(Option::as_ref).and_then(as_bool) == Some(true) => {
+                    Ok(values) if values[5].as_ref().and_then(as_bool) == Some(true) => {
                         cached.is_fullscreen = true;
                         fullscreen_away.insert(id);
                     }
@@ -480,9 +480,7 @@ impl WindowBackend for AxBackend {
                     Ok(_) if !cached.is_standard => continue,
                     // A background tab, or away: told apart below.
                     Ok(values) => {
-                        let origin = values.get(3).and_then(Option::as_ref).and_then(as_point).unwrap_or_default();
-                        let size = values.get(4).and_then(Option::as_ref).and_then(as_size).unwrap_or_default();
-                        let frame = Rect::new(origin.x, origin.y, size.width, size.height);
+                        let frame = frame_of(&values[0], &values[1]);
                         // Many apps do not list background tabs, which can then only
                         // be told from windows on another Space by frame.
                         // shortcut: a window on another Space at the frame of a window
@@ -499,46 +497,36 @@ impl WindowBackend for AxBackend {
         }
         // Background tabs give their place to the shown tab; the others are
         // away. A tab going to the background is replaced by one coming forward.
-        let mut shown: Vec<tabs::Shown> = windows
-            .iter()
-            .filter(|(_, w)| !w.is_minimized)
-            .map(|(_, w)| tabs::Shown {
-                id: w.id,
-                pid: w.pid,
-                frame: w.frame,
-                was_behind: was_behind.get(&w.id).copied(),
-                came_forward: came_forward.contains(&w.id),
-            })
-            .collect();
-        shown.sort_by_key(|s| !came_forward.contains(&s.id));
+        shown.sort_by_key(|s| !s.came_forward);
         let hosts = tabs::hosts(&shown, &hidden);
         for (_, info) in &mut windows {
             info.tabs = hidden.iter().filter(|h| hosts.get(&h.id) == Some(&info.id)).map(|h| h.id).collect();
         }
         for h in &hidden {
-            let host = hosts.get(&h.id).copied();
-            if host.is_none() && unknown_hidden.contains(&h.id) {
-                elements.remove(&h.id);
-                continue;
-            }
-            if host.is_none() && read_apps.contains(&h.pid) && self.is_hidden(h.pid, &mut hidden_apps) {
-                // Read for a window on its fullscreen Space.
-                if let Some(cached) = elements.remove(&h.id) {
-                    self.depart(h.id, &cached, Departure::AppHidden);
+            let tab_of = match hosts.get(&h.id) {
+                Some(&host) => Some(host),
+                None if unknown_hidden.contains(&h.id) => {
+                    elements.remove(&h.id);
+                    continue;
                 }
-                continue;
-            }
-            // Its shown tab is still there, if not on screen: minimized, on
-            // another Space, or its app busy.
-            let kept = h.host.filter(|old| host.is_none() && (elements.contains_key(old) || closing.contains_key(old)));
+                None if read_apps.contains(&h.pid) && self.is_hidden(h.pid, &mut hidden_apps) => {
+                    // Read for a window on its fullscreen Space.
+                    if let Some(cached) = elements.remove(&h.id) {
+                        self.depart(h.id, &cached, Departure::AppHidden);
+                    }
+                    continue;
+                }
+                // Its shown tab is still there, if not on screen: minimized,
+                // on another Space, its app busy, or just closed.
+                None => h.host.filter(|old| elements.contains_key(old) || closing.contains_key(old)),
+            };
             let Some(cached) = elements.get_mut(&h.id) else { continue };
-            let was_tab = cached.tab_of.is_some();
-            cached.tab_of = host.or(kept);
-            if cached.tab_of.is_some() {
-                cached.was_reported = false;
+            cached.tab_of = tab_of;
+            let was_reported = std::mem::replace(&mut cached.was_reported, false);
+            if tab_of.is_some() {
                 continue;
             }
-            if cached.was_reported || was_tab || came_forward_apps.contains(&h.pid) {
+            if was_reported || h.host.is_some() || came_forward_apps.contains(&h.pid) {
                 let why = if read_apps.contains(&h.pid) {
                     // The frames tell a background tab that was not matched from a window gone elsewhere.
                     let frames: Vec<String> = shown.iter().filter(|s| s.pid == h.pid).map(|s| show(s.frame)).collect();
@@ -550,7 +538,6 @@ impl WindowBackend for AxBackend {
                 };
                 log::line(format!("backend: {} {} away: {why}", h.id, cached.app_name));
             }
-            cached.was_reported = false;
             absent.push(h.id);
         }
         // A tab coming forward leaves none behind a closed one.

@@ -3,9 +3,8 @@
 //! macOS makes each native tab (Finder, Terminal, Ghostty) a window, but
 //! nothing names a window's tab group, and many apps list only the shown tab
 //! to Accessibility. A tab sent to the background keeps the frame of the tab
-//! that took its place, so it is matched by frame to the window coming
-//! forward, then stays with that tab, or whichever takes the front from it,
-//! while it is hidden.
+//! that took its place, so it is matched by frame, then stays with that tab,
+//! or whichever takes the front from it, while it is hidden.
 
 use std::collections::HashMap;
 
@@ -26,8 +25,8 @@ pub struct Shown {
 /// Which shown windows a frame alone may make a hidden window a tab of.
 #[derive(Clone, Copy, PartialEq)]
 pub enum ByFrame {
-    /// During a Space change, when a window on another Space can sit at a
-    /// shown window's frame.
+    /// None, as during a Space change, when a window on another Space can
+    /// sit at a shown window's frame.
     Never,
     /// Windows coming forward, as a tab does when another goes back. Not
     /// those already shown, which may share a parked column's frame with a
@@ -85,11 +84,10 @@ pub fn hosts(shown: &[Shown], hidden: &[Hidden]) -> HashMap<WindowId, WindowId> 
         }
         hosts.extend(next);
     }
-    for h in hidden {
-        if let (false, Some(host)) = (hosts.contains_key(&h.id), by_frame(h)) {
-            hosts.insert(h.id, host);
-        }
-    }
+    // Behind a tab that closed with no tab known to come forward from behind it.
+    let by_frame_alone: Vec<(WindowId, WindowId)> =
+        hidden.iter().filter(|h| !hosts.contains_key(&h.id)).filter_map(|h| Some((h.id, by_frame(h)?))).collect();
+    hosts.extend(by_frame_alone);
     hosts
 }
 
@@ -152,5 +150,10 @@ mod tests {
         assert_eq!(hosts(&[shown(5, G), forward], &[behind]), HashMap::from([(2, 3)]));
         let behind = Hidden { by_frame: ByFrame::Never, ..hidden(2, G, Some(1)) };
         assert!(hosts(&[shown(5, G), shown(3, F)], &[behind]).is_empty());
+    }
+
+    #[test]
+    fn a_tab_whose_shown_tab_closed_falls_back_on_its_frame() {
+        assert_eq!(hosts(&[shown(5, G), shown(3, F)], &[hidden(2, F, Some(1))]), HashMap::from([(2, 3)]));
     }
 }
