@@ -21,6 +21,9 @@ use crate::log;
 use crate::settle::Settling;
 use crate::tabs;
 
+/// How long a closed tab waits for one of its tabs to come forward.
+const CLOSING_HOLD: Duration = Duration::from_secs(1);
+
 /// A frame as `x,y wxh` for the log.
 fn show(frame: Rect) -> String {
     format!("{},{} {}x{}", frame.x, frame.y, frame.width, frame.height)
@@ -74,6 +77,10 @@ pub struct AxBackend {
     stalled: RefCell<HashMap<i32, Instant>>,
     /// Windows found gone since `departures()` was last called.
     departed: RefCell<Vec<(WindowId, Departure)>>,
+    /// Closed tabs with tabs behind them, and when they closed. Their
+    /// departure waits for one of those to come forward and take their
+    /// column, which may be a read later.
+    closing: RefCell<HashMap<WindowId, (CachedWindow, Instant)>>,
     /// Decides when a window that still exists but stays away has closed.
     absence: RefCell<Absence>,
     /// Whether a transition was noted since the last read.
@@ -418,6 +425,8 @@ impl WindowBackend for AxBackend {
         // Windows in fullscreen on another Space: not listed there, but keeping their column.
         let mut fullscreen_away = BTreeSet::new();
         let now = Instant::now();
+        let hosting: BTreeSet<WindowId> = previous.values().filter_map(|c| c.tab_of).collect();
+        let mut closing = self.closing.borrow_mut();
         let mut absence = self.absence.borrow_mut();
         for (id, mut cached) in previous {
             if elements.contains_key(&id) {
@@ -447,7 +456,12 @@ impl WindowBackend for AxBackend {
                 ];
                 match self.timed(pid, || cached.element.values(&probe)) {
                     Err(err) if err == kAXErrorInvalidUIElement => {
-                        self.depart(id, &cached, Departure::Destroyed);
+                        if hosting.contains(&id) {
+                            log::line(format!("backend: {id} {} closed; its column waits for a tab", cached.app_name));
+                            closing.insert(id, (cached, now));
+                        } else {
+                            self.depart(id, &cached, Departure::Destroyed);
+                        }
                         continue;
                     }
                     Ok(values) if values.get(1).and_then(Option::as_ref).and_then(as_bool) == Some(true) => {
@@ -516,7 +530,7 @@ impl WindowBackend for AxBackend {
             }
             // Its shown tab is still there, if not on screen: minimized, on
             // another Space, or its app busy.
-            let kept = h.host.filter(|old| host.is_none() && elements.contains_key(old));
+            let kept = h.host.filter(|old| host.is_none() && (elements.contains_key(old) || closing.contains_key(old)));
             let Some(cached) = elements.get_mut(&h.id) else { continue };
             let was_tab = cached.tab_of.is_some();
             cached.tab_of = host.or(kept);
@@ -539,6 +553,15 @@ impl WindowBackend for AxBackend {
             cached.was_reported = false;
             absent.push(h.id);
         }
+        // A tab coming forward leaves none behind a closed one.
+        closing.retain(|&id, (cached, since)| {
+            let waits = elements.values().any(|c| c.tab_of == Some(id)) && now.duration_since(*since) < CLOSING_HOLD;
+            if !waits {
+                self.depart(id, cached, Departure::Destroyed);
+            }
+            waits
+        });
+        drop(closing);
         // Background tabs are neither listed nor absent.
         let known: Vec<WindowId> =
             elements.iter().filter(|(_, c)| c.is_standard && c.tab_of.is_none()).map(|(&id, _)| id).collect();
@@ -598,7 +621,10 @@ impl WindowBackend for AxBackend {
     }
 
     fn next_check(&self) -> Option<Duration> {
-        self.absence.borrow().next_check(Instant::now())
+        let now = Instant::now();
+        let closing = self.closing.borrow();
+        let closing = closing.values().map(|(_, since)| (*since + CLOSING_HOLD).saturating_duration_since(now)).min();
+        self.absence.borrow().next_check(now).into_iter().chain(closing).min()
     }
 
     fn settling(&self) -> bool {
