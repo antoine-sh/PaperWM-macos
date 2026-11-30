@@ -21,6 +21,11 @@ use crate::log;
 use crate::settle::Settling;
 use crate::tabs;
 
+/// A frame as `x,y wxh` for the log.
+fn show(frame: Rect) -> String {
+    format!("{},{} {}x{}", frame.x, frame.y, frame.width, frame.height)
+}
+
 /// A failed call that took at least this long ran into the messaging
 /// timeout, so the app is busy rather than refusing the request.
 const TIMED_OUT: Duration = Duration::from_millis((ax::MESSAGING_TIMEOUT * 800.0) as u64);
@@ -331,7 +336,7 @@ impl WindowBackend for AxBackend {
                     None => {
                         if is_standard {
                             let tab_of = cached.and_then(|c| c.tab_of);
-                            hidden.push(tabs::Hidden { id, pid, frame, host: tab_of, by_frame: true });
+                            hidden.push(tabs::Hidden { id, pid, frame, host: tab_of, by_frame: tabs::ByFrame::Any });
                             if cached.is_none() {
                                 unknown_hidden.insert(id);
                             }
@@ -461,11 +466,11 @@ impl WindowBackend for AxBackend {
                         let size = values.get(4).and_then(Option::as_ref).and_then(as_size).unwrap_or_default();
                         let frame = Rect::new(origin.x, origin.y, size.width, size.height);
                         // Many apps do not list background tabs, which can then only
-                        // be told from windows on another Space by frame, as they go.
-                        // shortcut: a window sent to another Space just as one of its
-                        // app's appears at its frame passes for its tab; read the tab
+                        // be told from windows on another Space by frame.
+                        // shortcut: a window on another Space at the frame of a window
+                        // of its app coming forward passes for its tab; read the tab
                         // group if that misleads.
-                        let by_frame = !transition && cached.was_reported;
+                        let by_frame = if transition { tabs::ByFrame::Never } else { tabs::ByFrame::ComingForward };
                         hidden.push(tabs::Hidden { id, pid, frame, host: cached.tab_of, by_frame });
                     }
                     // Busy: it stays as it is.
@@ -484,6 +489,7 @@ impl WindowBackend for AxBackend {
                 pid: w.pid,
                 frame: w.frame,
                 was_behind: was_behind.get(&w.id).copied(),
+                came_forward: came_forward.contains(&w.id),
             })
             .collect();
         shown.sort_by_key(|s| !came_forward.contains(&s.id));
@@ -516,7 +522,9 @@ impl WindowBackend for AxBackend {
             }
             if cached.was_reported || was_tab {
                 let why = if read_apps.contains(&h.pid) {
-                    "its app does not show it"
+                    // The frames tell a background tab that was not matched from a window gone elsewhere.
+                    let frames: Vec<String> = shown.iter().filter(|s| s.pid == h.pid).map(|s| show(s.frame)).collect();
+                    &format!("its app does not show it; at {}, its shown windows at {frames:?}", show(h.frame))
                 } else if app_errors.contains_key(&h.pid) {
                     "its app failed to answer"
                 } else {
