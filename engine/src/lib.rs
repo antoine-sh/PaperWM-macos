@@ -15,6 +15,7 @@ pub mod log;
 pub mod mock;
 pub mod placement;
 pub mod settle;
+pub mod tabs;
 pub mod workspace;
 
 #[cfg(target_os = "macos")]

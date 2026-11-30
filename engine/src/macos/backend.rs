@@ -19,6 +19,7 @@ use crate::backend::{BackendError, Departure, Result, WindowBackend, WindowId, W
 use crate::geometry::{Point, Rect, Size};
 use crate::log;
 use crate::settle::Settling;
+use crate::tabs;
 
 /// A failed call that took at least this long ran into the messaging
 /// timeout, so the app is busy rather than refusing the request.
@@ -54,6 +55,8 @@ struct CachedWindow {
     is_fullscreen: bool,
     /// Whether the last read that looked at it reported it.
     was_reported: bool,
+    /// The shown tab of its native tab group it was last found behind.
+    tab_of: Option<WindowId>,
 }
 
 #[derive(Default)]
@@ -217,6 +220,11 @@ impl WindowBackend for AxBackend {
         let mut busy = BTreeSet::new();
         // Each window listed, with its app and whether it may still be being created.
         let mut listed = Vec::new();
+        // Standard windows neither on screen nor minimized: background tabs,
+        // or away. Those first seen as a listed background tab are forgotten
+        // unless they are one.
+        let mut hidden: Vec<tabs::Hidden> = Vec::new();
+        let mut unknown_hidden = BTreeSet::new();
         let mut app_errors: HashMap<i32, String> = HashMap::new();
         for (pid, (app_name, ids)) in apps {
             if self.is_stalled(pid) {
@@ -254,10 +262,6 @@ impl WindowBackend for AxBackend {
             read_apps.insert(pid);
             let mut complete = true;
             let mut in_list = BTreeSet::new();
-            // Off-screen standard windows, which hide behind the shown tab of
-            // their native tab group at the same frame.
-            let mut hidden: Vec<(WindowId, Rect)> = Vec::new();
-            let first = windows.len();
             for element in app_windows {
                 let Some(id) = element.window_id() else { continue };
                 in_list.insert(id);
@@ -323,7 +327,22 @@ impl WindowBackend for AxBackend {
                     None if is_fullscreen => usize::MAX,
                     None => {
                         if is_standard {
-                            hidden.push((id, frame));
+                            let tab_of = cached.and_then(|c| c.tab_of);
+                            hidden.push(tabs::Hidden { id, pid, frame, host: tab_of, by_frame: true });
+                            if cached.is_none() {
+                                unknown_hidden.insert(id);
+                            }
+                            let cached = CachedWindow {
+                                element,
+                                pid,
+                                is_standard,
+                                is_resizable: cached.and_then(|c| c.is_resizable),
+                                app_name: app_name.to_owned(),
+                                is_fullscreen,
+                                was_reported: cached.is_some_and(|c| c.was_reported),
+                                tab_of,
+                            };
+                            elements.insert(id, cached);
                         }
                         continue;
                     }
@@ -349,13 +368,9 @@ impl WindowBackend for AxBackend {
                         app_name: app_name.to_owned(),
                         is_fullscreen,
                         was_reported: true,
+                        tab_of: None,
                     },
                 );
-            }
-            // shortcut: a window on another Space at exactly a shown window's
-            // frame passes for its tab; read the tab group if that misleads.
-            for (_, info) in windows[first..].iter_mut().filter(|(_, w)| !w.is_minimized) {
-                info.tabs = hidden.iter().filter(|&&(_, frame)| frame == info.frame).map(|&(id, _)| id).collect();
             }
             // A known window on screen that its app does not list: Accessibility
             // already shows another Space while the window server does not, as
@@ -380,7 +395,6 @@ impl WindowBackend for AxBackend {
         }
 
         // Known windows not reported now: background tabs, departed, or away.
-        let tabs: BTreeSet<WindowId> = windows.iter().flat_map(|(_, w)| w.tabs.iter().copied()).collect();
         let mut hidden_apps = HashMap::new();
         let mut absent = Vec::new();
         let mut unanswered = Vec::new();
@@ -390,10 +404,6 @@ impl WindowBackend for AxBackend {
         let mut absence = self.absence.borrow_mut();
         for (id, mut cached) in previous {
             if elements.contains_key(&id) {
-                continue;
-            }
-            if tabs.contains(&id) {
-                // The engine hands its place to the shown tab.
                 continue;
             }
             let pid = cached.pid;
@@ -410,7 +420,13 @@ impl WindowBackend for AxBackend {
                 unanswered.push(id);
             }
             if look {
-                let probe = [kAXSubroleAttribute, kAXMinimizedAttribute, FULL_SCREEN_ATTRIBUTE];
+                let probe = [
+                    kAXSubroleAttribute,
+                    kAXMinimizedAttribute,
+                    FULL_SCREEN_ATTRIBUTE,
+                    kAXPositionAttribute,
+                    kAXSizeAttribute,
+                ];
                 match self.timed(pid, || cached.element.values(&probe)) {
                     Err(err) if err == kAXErrorInvalidUIElement => {
                         self.depart(id, &cached, Departure::Destroyed);
@@ -430,19 +446,14 @@ impl WindowBackend for AxBackend {
                     }
                     // The engine never manages other windows; one ordered out is just forgotten.
                     Ok(_) if !cached.is_standard => continue,
-                    Ok(_) => {
-                        if cached.was_reported {
-                            let why = if read_apps.contains(&pid) {
-                                "its app does not show it"
-                            } else if app_errors.contains_key(&pid) {
-                                "its app failed to answer"
-                            } else {
-                                "its app has nothing on screen"
-                            };
-                            log::line(format!("backend: {id} {} away: {why}", cached.app_name));
-                        }
-                        cached.was_reported = false;
-                        absent.push(id);
+                    // A background tab, or away: told apart below.
+                    Ok(values) => {
+                        let origin = values.get(3).and_then(Option::as_ref).and_then(as_point).unwrap_or_default();
+                        let size = values.get(4).and_then(Option::as_ref).and_then(as_size).unwrap_or_default();
+                        let frame = Rect::new(origin.x, origin.y, size.width, size.height);
+                        // Many apps do not list background tabs, which can then
+                        // only be told from windows on another Space by frame.
+                        hidden.push(tabs::Hidden { id, pid, frame, host: cached.tab_of, by_frame: !transition });
                     }
                     // Busy: it stays as it is.
                     Err(_) => unanswered.push(id),
@@ -450,7 +461,40 @@ impl WindowBackend for AxBackend {
             }
             elements.insert(id, cached);
         }
-        let known: Vec<WindowId> = elements.iter().filter(|(_, c)| c.is_standard).map(|(&id, _)| id).collect();
+        // Background tabs give their place to the shown tab; the others are away.
+        let shown: Vec<(WindowId, i32, Rect)> =
+            windows.iter().filter(|(_, w)| !w.is_minimized).map(|(_, w)| (w.id, w.pid, w.frame)).collect();
+        let hosts = tabs::hosts(&shown, &hidden);
+        for (_, info) in &mut windows {
+            info.tabs = hidden.iter().filter(|h| hosts.get(&h.id) == Some(&info.id)).map(|h| h.id).collect();
+        }
+        for h in &hidden {
+            let host = hosts.get(&h.id).copied();
+            if host.is_none() && unknown_hidden.contains(&h.id) {
+                elements.remove(&h.id);
+                continue;
+            }
+            let Some(cached) = elements.get_mut(&h.id) else { continue };
+            cached.tab_of = host;
+            if host.is_some() {
+                continue;
+            }
+            if cached.was_reported {
+                let why = if read_apps.contains(&h.pid) {
+                    "its app does not show it"
+                } else if app_errors.contains_key(&h.pid) {
+                    "its app failed to answer"
+                } else {
+                    "its app has nothing on screen"
+                };
+                log::line(format!("backend: {} {} away: {why}", h.id, cached.app_name));
+            }
+            cached.was_reported = false;
+            absent.push(h.id);
+        }
+        // Background tabs are neither listed nor absent.
+        let known: Vec<WindowId> =
+            elements.iter().filter(|(_, c)| c.is_standard && c.tab_of.is_none()).map(|(&id, _)| id).collect();
         // Windows of apps not read are there if the window server shows them.
         let reported: BTreeSet<WindowId> = windows.iter().map(|(_, w)| w.id).collect();
         let present: Vec<WindowId> = known
